@@ -39,7 +39,7 @@ namespace NOMAD.Simulation
         };
         private const double HoldSeconds = 10, LearningDeadlineSeconds = 1500;
         // The aircraft turn between the two learning sweeps (Gazebo yaw, ENU), and how long each turn step may take.
-        private const double TurnDegrees = 90, TurnSeconds = 20, SettleSeconds = 3;
+        private const double TurnDegrees = 90, TurnSeconds = 20, SettleSeconds = 3, ContinueRetrySeconds = 40;
 
         private void CheckAirframe(string run)
         {
@@ -163,7 +163,7 @@ namespace NOMAD.Simulation
                 Action<string> next = name => { stage = name; stageStarted = _clock.Elapsed.TotalSeconds; };
                 double poseUntil = 0;
                 // Heading (ArduPilot, NED) before the turn; when the Gazebo turn was acknowledged, and its true yaw.
-                double headingBefore = double.NaN, turnAcknowledged = double.NaN, turnYaw = 0;
+                double headingBefore = double.NaN, turnAcknowledged = double.NaN, turnYaw = 0, continueAt = 0;
                 // Each pose holds for its travel at the profile's gimbal rate, then for HoldSeconds.
                 Action<int> aim = index =>
                 {
@@ -277,10 +277,17 @@ namespace NOMAD.Simulation
                                     expected.ToString("0.0"));
                                 return;
                             }
-                            if (now - turnAcknowledged < SettleSeconds) { return; }
+                            if (now - turnAcknowledged < SettleSeconds || now < continueAt) { return; }
                             if (stage == "return") { next("validate"); aim(0); return; }
                             player.ToggleAirframeLearning();
-                            Require(!(bool)field("_learnTurnWait"), "continue_refused: " + Hint(player));
+                            // An operator clicks Continue again: retry every 2 s while the pose is unknown.
+                            if ((bool)field("_learnTurnWait"))
+                            {
+                                Require(now - turnAcknowledged < SettleSeconds + ContinueRetrySeconds,
+                                    "continue_refused: " + Hint(player));
+                                continueAt = now + 2;
+                                return;
+                            }
                             next("learn-turned");
                         }
                         else if (stage == "validate")
