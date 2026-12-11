@@ -92,10 +92,12 @@ namespace NOMAD.MissionPlanner
         private void PaintFollowBadge(VideoSurface surface, Media.DrawingContext graphics)
         {
             var frame = _displayFrame;
-            if (_flightFollow?.Active != true || frame == null) { return; }
-            string badge = FollowBadge(_flightFollow.Status);
+            bool goTo = _goTo?.Active == true;
+            if ((_flightFollow?.Active != true && !goTo) || frame == null) { return; }
+            string badge = goTo ? GoToBadge(_goTo.Status) : FollowBadge(_flightFollow.Status);
+            bool normal = goTo ? badge.StartsWith("GO TO: ", StringComparison.Ordinal) : badge == "FOLLOWING";
             var area = VideoGeometry.ImageRectangle(frame.Size, surface.Viewport);
-            DrawLabel(surface, graphics, badge, badge == "FOLLOWING" ? WpfTheme.Info : WpfTheme.Warning,
+            DrawLabel(surface, graphics, badge, normal ? WpfTheme.Info : WpfTheme.Warning,
                 area.Right - 8, area.Top + 8, 1, 0, area);
         }
 
