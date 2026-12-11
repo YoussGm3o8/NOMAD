@@ -25,6 +25,8 @@ internal static partial class VideoLifetimeTests
         private readonly object _gate = new object();
         private readonly Func<MAVLinkInterface> _previousConnection;
         private volatile bool _stopping;
+        // Where the worker is, for the diagnostic when it does not stop.
+        private volatile string _workerState = "not started";
         private Exception _failure;
         private int _mountTargets;
         private readonly List<(int Channel, int Pwm)> _servoTargets = new List<(int Channel, int Pwm)>();
@@ -138,12 +140,21 @@ internal static partial class VideoLifetimeTests
         private void Respond()
         {
             var parser = new MAVLink.MavlinkParse();
+            var socket = _server.Client;
             while (!_stopping)
             {
                 try
                 {
+                    // The reader owns its stop: it waits at most 20 ms at a time and enters the parser only when
+                    // bytes have arrived. It is never inside a blocking receive on a quiet socket when Dispose
+                    // closes it, so it does not depend on the close to interrupt that receive.
+                    _workerState = "waiting for data";
+                    if (!socket.Poll(20000, SelectMode.SelectRead)) { continue; }
+                    if (socket.Available == 0) { _workerState = "closed by Mission Planner"; return; }
+                    _workerState = "reading a packet";
                     var packet = parser.ReadPacket(_server.GetStream());
                     if (packet == null) { continue; }
+                    _workerState = "handling message " + packet.msgid;
                     Observer?.Invoke(packet, Stopwatch.GetTimestamp());
                     if (packet.msgid == (uint)MAVLink.MAVLINK_MSG_ID.MOUNT_CONTROL)
                     { Interlocked.Increment(ref _mountTargets); }
@@ -178,8 +189,9 @@ internal static partial class VideoLifetimeTests
                 catch (IOException) { }
                 catch (ObjectDisposedException) { }
                 catch (SocketException) { }
-                catch (Exception error) { _failure = error; return; }
+                catch (Exception error) { _failure = error; _workerState = "failed: " + error.GetType().Name; return; }
             }
+            _workerState = "stopped";
         }
 
         private void Send(MAVLink.MAVLINK_MSG_ID id, object payload, byte system = 201)
@@ -194,9 +206,12 @@ internal static partial class VideoLifetimeTests
         public void Dispose()
         {
             _stopping = true;
+            Observer = null;
             _server.Close();
             Connection.Close();
-            Check(_worker.Join(2000), "Synthetic tracking peer failed to stop");
+            // The worker checks _stopping at least every 20 ms; 2 s leaves room for a loaded host.
+            Check(_worker.Join(2000), "Synthetic tracking peer failed to stop in 2 s: worker was " + _workerState +
+                ", thread state " + _worker.ThreadState);
             _listener.Stop();
             OutputController.Shutdown();
             OutputController.CurrentConnection = _previousConnection;
