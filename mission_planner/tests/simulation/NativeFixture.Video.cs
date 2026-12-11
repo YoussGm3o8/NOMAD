@@ -326,6 +326,11 @@ namespace NOMAD.Simulation
                             commanded_pitch = player.CommandedPitchDeg, commanded_yaw = player.CommandedYawDeg,
                             motion_current = frame.Motion?.IsCurrent,
                             heading_relative = frame.Motion?.Heading?.RelativeDegrees,
+                            // The camera pose the Object search shift (camera-turn hint) uses; null means no hint.
+                            motion_orientation = frame.Motion?.Orientation == null ? null : new[] {
+                                frame.Motion.Orientation.PitchDegrees, frame.Motion.Orientation.RollDegrees,
+                                frame.Motion.Orientation.HeadingDegrees },
+                            motion_gap = frame.Motion?.CameraGap,
                             latest_worker_timing = Volatile.Read(ref area)?.LastTiming,
                             latest_object_diagnostic = objectState?.LastObjectDiagnostic ??
                                 Volatile.Read(ref gpuTracker)?.LastDiagnostic,
