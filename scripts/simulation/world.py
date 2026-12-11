@@ -127,6 +127,12 @@ def create(
     sensor = camera.getroot().find(".//sensor[@name='camera']")
     ET.SubElement(sensor, "topic").text = "/nomad/rgb"
     sensor.find("camera/horizontal_fov").text = str(math.radians(horizontal_fov))
+    # Optional camera rate (1..30 Hz) for depth rate studies; the oracle camera copies it.
+    camera_hz = os.environ.get("NOMAD_SIMULATION_CAMERA_HZ")
+    if camera_hz:
+        if not camera_hz.isdigit() or not 1 <= int(camera_hz) <= 30:
+            raise ValueError("NOMAD_SIMULATION_CAMERA_HZ must be 1..30")
+        sensor.find("update_rate").text = camera_hz
     ET.SubElement(sensor.find("camera/image"), "format").text = "R8G8B8"
     for plugin in list(sensor.findall("plugin")):
         if plugin.get("name") == "CameraZoomPlugin":
