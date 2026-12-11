@@ -5,7 +5,8 @@ using System.Linq;
 
 namespace NOMAD.MissionPlanner
 {
-    internal enum PreflightState { Pass, Fail, Unknown }
+    // Warn: shown with its consequence, never a refusal.
+    internal enum PreflightState { Pass, Fail, Unknown, Warn }
 
     // One fly follow precondition. Fix is the refusal text when this is the first item that does not pass.
     internal sealed class PreflightItem
@@ -34,19 +35,33 @@ namespace NOMAD.MissionPlanner
         internal double? ProximityType { get; set; }
         internal double? AvoidEnable { get; set; }
         internal double? GuidedTimeout { get; set; }
+        // Fly to here: Tracking must then be off, and these are read too.
+        internal bool GoTo { get; set; }
+        internal bool? ScanFresh { get; set; }
+        internal string ScanGap { get; set; }
+        internal double? AvoidMargin { get; set; }
     }
 
-    // The fly follow start checks, in refusal order. NOMAD never writes an ArduPilot parameter: a fix names the
-    // value to set in the Mission Planner parameter page.
+    // The fly follow or fly to here start checks, in refusal order. Items only fly to here has end in GoToMark; the
+    // others are shared. NOMAD never writes an ArduPilot parameter: a fix names the value to set in the Mission
+    // Planner parameter page.
     internal static class FollowPreflight
     {
         internal const uint CopterGuided = 4;
         internal const double MinimumGuidedTimeout = .1, MaximumGuidedTimeout = 30;
+        internal const string GoToMark = " (fly to here)";
+        // SITL (docs/video.md): AVOID_MARGIN 1.5 let the aircraft through 3 m and 4 m gaps; 2 stopped it at 3 m/s.
+        internal const double GapMargin = 1.5;
 
         internal static List<PreflightItem> Check(FollowPreflightInput input)
         {
             var items = new List<PreflightItem>();
-            if (input.Tracking.HasValue)
+            if (input.GoTo && input.Tracking.HasValue)
+            {
+                items.Add(Flag("Gimbal tracking" + GoToMark, !input.Tracking.Value, "off", "active", "off",
+                    "Stop gimbal tracking first: fly to here turns the aircraft so the camera faces the course."));
+            }
+            else if (input.Tracking.HasValue)
             {
                 items.Add(Flag("Gimbal tracking", input.Tracking.Value, "verified", "off", "verified target",
                     "Fly follow needs active gimbal tracking of a verified target."));
@@ -58,8 +73,14 @@ namespace NOMAD.MissionPlanner
             }
             if (input.DepthOn.HasValue)
             {
-                items.Add(Flag("Depth", input.DepthOn.Value, "on", "off", "on",
-                    "Fly follow needs Depth on, so ArduPilot can avoid obstacles."));
+                items.Add(Flag("Depth", input.DepthOn.Value, "on", "off", "on", (input.GoTo ? "Fly to here" :
+                    "Fly follow") + " needs Depth on, so ArduPilot can avoid obstacles."));
+            }
+            if (input.GoTo && input.ScanFresh.HasValue)
+            {
+                items.Add(Flag("Obstacle scan" + GoToMark, input.ScanFresh.Value, "fresh", "none in 1 s", "fresh",
+                    "Fly to here needs a fresh obstacle scan (" + (input.ScanGap ?? "no depth frame") + "). Fly " +
+                    "where Depth sees the ground ahead."));
             }
             bool heartbeat = input.Connected && input.ArduCopter.HasValue;
             items.Add(new PreflightItem("Aircraft link", !input.Connected ? "no writable connection" :
@@ -86,12 +107,30 @@ namespace NOMAD.MissionPlanner
                 value => value >= MinimumGuidedTimeout && value <= MaximumGuidedTimeout, "0.1 s to 30 s (0.5 s)",
                 "Fly follow needs GUID_TIMEOUT from 0.1 s to 30 s. Set 0.5 in the Mission Planner parameter page.",
                 unknown));
+            if (input.GoTo) { items.Add(AvoidMargin(input.AvoidMargin)); }
             return items;
         }
 
-        // The fix of the first item that does not pass; null when all pass.
-        internal static string Refusal(IEnumerable<PreflightItem> items) =>
-            items.FirstOrDefault(item => item.State != PreflightState.Pass)?.Fix;
+        // ArduPilot simple avoidance stops a velocity setpoint AVOID_MARGIN from each obstacle, before the planner's
+        // 1 m clearance. A warning, not a refusal: the aircraft then holds in a gap that the planner can pass.
+        private static PreflightItem AvoidMargin(double? margin)
+        {
+            string name = "AVOID_MARGIN" + GoToMark, required = "1.5 m or less for forest gaps";
+            if (!margin.HasValue || double.IsNaN(margin.Value))
+            {
+                return new PreflightItem(name, "not received", required, PreflightState.Warn,
+                    "AVOID_MARGIN not received: ArduPilot may stop before gaps that the planner can pass.");
+            }
+            string current = margin.Value.ToString("0.#", CultureInfo.InvariantCulture);
+            if (margin.Value <= GapMargin) { return new PreflightItem(name, current, required, PreflightState.Pass, ""); }
+            return new PreflightItem(name, current, required, PreflightState.Warn, "ArduPilot stops " + current +
+                " m from obstacles: forest gaps narrower than " + (2 * margin.Value).ToString("0.#",
+                CultureInfo.InvariantCulture) + " m will hold. NOMAD does not change it.");
+        }
+
+        // The fix of the first item that does not pass; null when all pass. A warning never refuses.
+        internal static string Refusal(IEnumerable<PreflightItem> items) => items.FirstOrDefault(item =>
+            item.State != PreflightState.Pass && item.State != PreflightState.Warn)?.Fix;
 
         private static PreflightItem Flag(string name, bool pass, string yes, string no, string required, string fix) =>
             new PreflightItem(name, pass ? yes : no, required, pass ? PreflightState.Pass : PreflightState.Fail, fix);
