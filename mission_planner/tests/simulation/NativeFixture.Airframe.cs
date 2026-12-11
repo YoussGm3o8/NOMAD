@@ -37,7 +37,7 @@ namespace NOMAD.Simulation
         {
             (-10, 0), (-20, 0), (0, 0), (-10, 90), (-20, 90), (-10, -90), (-20, -90),
         };
-        private const double HoldSeconds = 10, LearningDeadlineSeconds = 900;
+        private const double HoldSeconds = 10, LearningDeadlineSeconds = 1500;
         // The aircraft turn between the two learning sweeps (Gazebo yaw, ENU), and how long each turn step may take.
         private const double TurnDegrees = 90, TurnSeconds = 20, SettleSeconds = 3;
 
@@ -85,12 +85,32 @@ namespace NOMAD.Simulation
                 TrackingMode = "Area", TrackingCalibrated = true, HorizontalFovDeg = hfov,
                 PitchMinDeg = -85, PitchMaxDeg = 45, YawMinDeg = -160, YawMaxDeg = 160,
                 TrackingMaxRateDegSec = 20, DropOldFrames = true, QueueMaxBuffers = 1 };
+            // Optional operator-like limits: "pitchMin pitchMax yawMin yawMax rate" (degrees, degrees per second).
+            string limits = Environment.GetEnvironmentVariable("NOMAD_SIMULATION_AIRFRAME_LIMITS");
+            if (!string.IsNullOrWhiteSpace(limits))
+            {
+                var values = limits.Split(' ').Select(value => int.Parse(value,
+                    System.Globalization.CultureInfo.InvariantCulture)).ToArray();
+                profile.PitchMinDeg = values[0]; profile.PitchMaxDeg = values[1];
+                profile.YawMinDeg = values[2]; profile.YawMaxDeg = values[3]; profile.TrackingMaxRateDegSec = values[4];
+            }
+            // Latest mount report as NOMAD decodes it for a servo mount (pitch, roll, yaw), for the record only.
+            double[] mountReport = null;
+            int mountSubscription = _connection.SubscribeToPacketType(
+                MAVLink.MAVLINK_MSG_ID.GIMBAL_DEVICE_ATTITUDE_STATUS, packet =>
+                {
+                    if (VideoMotionHistory.TryReportedPose(packet.ToStructure<
+                        MAVLink.mavlink_gimbal_device_attitude_status_t>(), out double p, out double r, out double y,
+                        out bool _, true))
+                    { mountReport = new[] { Math.Round(p, 2), Math.Round(r, 2), Math.Round(y, 2) }; }
+                    return true;
+                }, 201, 1, false);
             var pipeline = new PipelineProbe();
             var json = new JavaScriptSerializer();
             using (var form = new OwnedForm { ShowInTaskbar = false, StartPosition = FormStartPosition.Manual,
                 Location = new Point(-2500, -2500), ClientSize = new Size(900, 700), Text = "NOMAD airframe evaluation" })
             using (var player = new EmbeddedVideoPlayer(profile, true, CancellationToken.None, () => pipeline, _config))
-            using (var timer = new System.Windows.Forms.Timer { Interval = 33 })
+            using (var timer = new System.Windows.Forms.Timer { Interval = 15 })
             using (var bridge = new RtpBridge(IPAddress.Loopback, 15761, 15600))
             using (var records = new StreamWriter(Path.Combine(run, "airframe-frames.jsonl")))
             using (var scans = obstacles ? new StreamWriter(Path.Combine(run, "obstacle-frames.jsonl")) : null)
@@ -147,10 +167,12 @@ namespace NOMAD.Simulation
                 // Each pose holds for its travel at the profile's gimbal rate, then for HoldSeconds.
                 Action<int> aim = index =>
                 {
-                    double travel = Math.Max(Math.Abs(poses[index].Pitch - GimbalController.TargetPitchDeg),
-                        Math.Abs(poses[index].Yaw - GimbalController.TargetYawDeg));
-                    Require(Complete(GimbalController.RequestScreenTargetAsync(poses[index].Pitch, 0,
-                        poses[index].Yaw)).Submitted, "validation_pose_not_submitted");
+                    float aimPitch = Math.Max(profile.PitchMinDeg, Math.Min(profile.PitchMaxDeg, poses[index].Pitch));
+                    float aimYaw = Math.Max(profile.YawMinDeg, Math.Min(profile.YawMaxDeg, poses[index].Yaw));
+                    double travel = Math.Max(Math.Abs(aimPitch - GimbalController.TargetPitchDeg),
+                        Math.Abs(aimYaw - GimbalController.TargetYawDeg));
+                    Require(Complete(GimbalController.RequestScreenTargetAsync(aimPitch, 0,
+                        aimYaw)).Submitted, "validation_pose_not_submitted");
                     pose = index;
                     poseUntil = _clock.Elapsed.TotalSeconds + travel / profile.TrackingMaxRateDegSec + HoldSeconds;
                 };
@@ -167,7 +189,9 @@ namespace NOMAD.Simulation
                             sequence = frame.Sequence;
                             records.WriteLine(json.Serialize(Record(frame, stage, pose, profile,
                                 stage == "validate" || stage == "neutral" ? learned : null,
-                                pipeline.CaptureFor(frame.ReceivedTicks))));
+                                pipeline.CaptureFor(frame.ReceivedTicks), new { seconds = Math.Round(now, 3),
+                                    target = new[] { GimbalController.TargetPitchDeg, GimbalController.TargetYawDeg },
+                                    mount = mountReport, hint = Hint(player) })));
                         }
                         while (autopilot != null && received.TryDequeue(out object message))
                         { autopilot.WriteLine(json.Serialize(new { stage, pose, message })); }
@@ -276,6 +300,7 @@ namespace NOMAD.Simulation
                 form.Shown += (sender, args) => { player.StartStream(); timer.Start(); };
                 Application.Run(form);
                 foreach (int id in subscriptions) { _connection.UnSubscribeToPacketType(id); }
+                _connection.UnSubscribeToPacketType(mountSubscription);
                 if (failure != null) { throw failure; }
             }
             _cases.Add(new { name = "airframe_evaluation", recorded = true });
@@ -290,13 +315,19 @@ namespace NOMAD.Simulation
             var camera = motion?.IsCurrent == true ? motion.Camera : null;
             var hits = new StringBuilder();
             var ranges = new List<double>();
+            // Camera-relative north, east, down of each hit (as ObstacleMemory places it), for offline confirmation.
+            var points = new List<double[]>();
             if (scan != null)
             {
                 for (int index = 0; index < scan.Hits.Length; index++)
                 {
                     hits.Append(scan.Hits[index] ? '1' : '0');
                     if (scan.Hits[index])
-                    { ranges.Add(Math.Round(Math.Sqrt(Math.Pow(scan.North[index], 2) + Math.Pow(scan.East[index], 2)), 2)); }
+                    {
+                        ranges.Add(Math.Round(Math.Sqrt(Math.Pow(scan.North[index], 2) + Math.Pow(scan.East[index], 2)), 2));
+                        points.Add(new[] { Math.Round(scan.North[index], 2), Math.Round(scan.East[index], 2),
+                            Math.Round(scan.Down[index], 2) });
+                    }
                 }
             }
             return new
@@ -312,7 +343,7 @@ namespace NOMAD.Simulation
                 grid = depth.Grid.Select(value => Math.Round(value, 5)).ToArray(),
                 height_above_ground = camera == null ? (double?)null : camera.AltitudeMslMeters -
                     camera.HomeAltitudeMslMeters - camera.GroundHeightAboveHomeMeters,
-                distances_cm = scan?.DistancesCm, sent_points = sent,
+                distances_cm = scan?.DistancesCm, sent_points = sent, points, received_ticks = depth.ReceivedTicks,
             };
         }
 
@@ -341,7 +372,7 @@ namespace NOMAD.Simulation
 
         // One displayed frame: its capture sequence (joins the oracle), NOMAD's pose and, when given, the mask cells.
         private static object Record(VideoFrame frame, string stage, int pose, VideoInputProfile profile,
-            AirframeMask mask, long? capture)
+            AirframeMask mask, long? capture, object extra = null)
         {
             var motion = frame.Motion;
             var orientation = motion?.Orientation;
@@ -363,7 +394,7 @@ namespace NOMAD.Simulation
                     orientation.HeadingDegrees },
                 source = orientation?.Source, gap = motion?.CameraGap,
                 body = body == null ? null : new[] { body.RollDegrees, body.PitchDegrees, body.YawDegrees },
-                mask_columns = MaskColumns, mask_rows = MaskRows, mask = cells,
+                mask_columns = MaskColumns, mask_rows = MaskRows, mask = cells, extra,
             };
         }
     }

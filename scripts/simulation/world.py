@@ -4,6 +4,7 @@
 import hashlib
 import json
 import math
+import os
 import random
 import shutil
 import struct
@@ -26,6 +27,16 @@ OBSTACLES = (
     (56, -8, 16, 0.5),
 )
 IGNORED = (("car", 14, 3, 2.2), ("barrel_a", 9, 1, 0.3), ("barrel_b", 10, 1.5, 0.3))
+# Optional far thin trunks to the south (20, 30 and 45 m; 0.3 and 0.5 m), for depth range studies only.
+if os.environ.get("NOMAD_SIMULATION_FAR_TRUNKS") == "1":
+    OBSTACLES += (
+        (57, 5.18, -19.32, 0.5),
+        (58, -5.18, -19.32, 0.3),
+        (59, 12.68, -27.19, 0.3),
+        (60, -2.61, -29.89, 0.5),
+        (61, 3.92, -44.83, 0.3),
+        (62, -19.02, -40.78, 0.5),
+    )
 
 
 def texture(path, seed=173):
